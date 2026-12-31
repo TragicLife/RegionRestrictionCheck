@@ -1218,21 +1218,27 @@ function MediaUnlockTest_Salto() {
 }
 
 function MediaUnlockTest_LineTV.TW() {
-    local tmpresult=$(curl $curlArgs -${1} --user-agent "${UA_Browser}" -sSL --max-time 10 "https://www.linetv.tw/drama/11829/eps/1" 2>&1 | keep_matches 'window\.__INITIAL_STATE__|"eps_info" *: *\[|"durationInMs" *: *[0-9]+')
-    if [[ "$tmpresult" = "curl"* ]]; then
+    local tmpresult=$(curl $curlArgs -${1} --user-agent "${UA_Browser}" -sSL --max-time 10 "https://www.linetv.tw/api/part/v2/11829/eps/1/part?appId=062097f1b1f34e11e7f82aag22000aee&device=desktop_web&productType=VOD" 2>&1)
+    if [[ "$tmpresult" == "curl"* ]]; then
         print_network_failure "LineTV.TW:\t\t\t\t" "$1" "www.linetv.tw"
         return
     fi
-    if [[ "$tmpresult" != *"window.__INITIAL_STATE__"* ]]; then
+    local code=$(printf '%s' "$tmpresult" | json_query -r '.code // empty')
+    local countryCode=$(printf '%s' "$tmpresult" | json_query -r '.countryCode // empty')
+    if [ "$code" = "4003" ] || { [ -n "$countryCode" ] && [ "$countryCode" != "228" ]; }; then
         echo -n -e "\r LineTV.TW:\t\t\t\t${Font_Red}No${Font_Suffix}\n"
         return
     fi
-    # Episode details are only embedded in the page state when playback is allowed.
-    if echo "$tmpresult" | grep -qE '"eps_info" *: *\[' && echo "$tmpresult" | grep -qE '"durationInMs" *: *[0-9]+'; then
+    if [ "$code" = "2000" ] && [ "$countryCode" = "228" ]; then
         echo -n -e "\r LineTV.TW:\t\t\t\t${Font_Green}Yes${Font_Suffix}\n"
         return
     fi
-    echo -n -e "\r LineTV.TW:\t\t\t\t${Font_Red}No${Font_Suffix}\n"
+    debug_log "code=${code} countryCode=${countryCode} body=$(printf '%s' "$tmpresult" | head -c 200 | tr -d '\n')"
+    if [ -n "$code" ]; then
+        echo -n -e "\r LineTV.TW:\t\t\t\t${Font_Red}Failed (Unexpected Result: ${code})${Font_Suffix}\n"
+    else
+        echo -n -e "\r LineTV.TW:\t\t\t\t${Font_Red}Failed${Font_Suffix}\n"
+    fi
 }
 
 function MediaUnlockTest_Viu.com() {
