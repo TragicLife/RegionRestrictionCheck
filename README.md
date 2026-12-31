@@ -10,7 +10,7 @@
 **使用脚本前请确认curl已安装**
 
 ````bash
-bash <(curl -L -s https://github.com/1-stream/RegionRestrictionCheck/raw/main/check.sh)
+bash <(curl -L -s https://github.com/TragicLife/RegionRestrictionCheck/raw/main/check.sh)
 ````
 
 ## 参数
