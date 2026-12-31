@@ -4131,36 +4131,53 @@ function MediaUnlockTest_BilibiliAnimeNew() {
     fi
 }
 
+# Print the country code reported by a site's Cloudflare /cdn-cgi/trace endpoint.
+# $1: IP version, $2: trace URL
+get_cf_trace_region() {
+    local region=$(CF_WAF_MARK="" curl $curlArgs -${1} --user-agent "${UA_Browser}" -sSL --max-time 10 "$2" 2>/dev/null | grep '^loc=' | head -n 1 | cut -d= -f2 | tr -d '\r')
+    region=$(to_upper "$region")
+    if [[ "$region" == "T1" ]]; then
+        region="Tor"
+    fi
+    printf '%s' "$region"
+}
+
 function MediaUnlockTest_ChatGPT() {
-    local tmpresult=$(curl $curlArgs -${1} --user-agent "${UA_Browser}" -SsLI --max-time 10 "https://chatgpt.com" 2>&1)
-    local tmpresult1=$(curl $curlArgs -${1} --user-agent "${UA_Browser}" -SsL --max-time 10 "https://ios.chat.openai.com" 2>&1)
-    local cf_details=$(echo "$tmpresult1" | json_query .cf_details)
-    if [[ "$tmpresult" == "curl"* ]]; then
+    local tmpresult=$(curl $curlArgs -${1} --user-agent "${UA_Browser}" -sSLi --max-time 10 -w '\n%{http_code}' "https://chatgpt.com/" 2>&1 | keep_matches '^[0-9]{3}$|^[Cc][Ff]-[Mm]itigated: *challenge|<title[^>]*>[^<]*</title>|__reactRouterContext|chatgpt\.com/auth/login|client-bootstrap|unsupported_country|blocked_why_headline')
+    local httpcode=$(echo "$tmpresult" | grep -E '^[0-9]{3}$' | tail -n 1)
+    if [[ "$tmpresult" == "curl"* ]] || [[ "$httpcode" == "000" ]] || [ -z "$httpcode" ]; then
         print_network_failure "ChatGPT:\t\t\t\t" "$1" "chatgpt.com"
         return
     fi
 
-    local result1=$(echo "$tmpresult" | grep 'location' )
-    if [ ! -n "$result1" ]; then
-        if [[ "$tmpresult1" == *"blocked_why_headline"* ]]; then
-            echo -n -e "\r ChatGPT:\t\t\t\t${Font_Red}No  (Blocked)${Font_Suffix}\n"
-            return
-        fi
-        if [[ "$tmpresult1" == *"unsupported_country_region_territory"* ]]; then
+    local region=$(get_cf_trace_region "$1" "https://chatgpt.com/cdn-cgi/trace")
+    local regionSuffix=""
+    if [ -n "$region" ]; then
+        regionSuffix=" (Region: ${region})"
+    fi
+
+    if [[ "$httpcode" == "429" ]]; then
+        echo -n -e "\r ChatGPT:\t\t\t\t${Font_Yellow}Rate Limited${regionSuffix}${Font_Suffix}\n"
+        return
+    fi
+
+    if [[ "$tmpresult" == *"blocked_why_headline"* ]]; then
+        echo -n -e "\r ChatGPT:\t\t\t\t${Font_Red}No  (Blocked)${Font_Suffix}\n"
+        return
+    fi
+
+    if [[ "$httpcode" == "451" ]] || [[ "$tmpresult" == *"unsupported_country"* ]]; then
+        if [ -n "$region" ]; then
+            echo -n -e "\r ChatGPT:\t\t\t\t${Font_Red}No  (Unsupported Region: ${region})${Font_Suffix}\n"
+        else
             echo -n -e "\r ChatGPT:\t\t\t\t${Font_Red}No  (Unsupported Region)${Font_Suffix}\n"
-            return
         fi
-        if [[ "$cf_details" == *"(1)"* ]]; then
-            echo -n -e "\r ChatGPT:\t\t\t\t${Font_Red}No  (Disallowed ISP[1])${Font_Suffix}\n"
-            return
-        fi
-        if [[ "$cf_details" == *"(2)"* ]]; then
-            echo -n -e "\r ChatGPT:\t\t\t\t${Font_Red}No  (Disallowed ISP[2])${Font_Suffix}\n"
-            return
-        fi
-    	echo -n -e "\r ChatGPT:\t\t\t\t${Font_Red}No${Font_Suffix}\n"
-    else
-    	local region1=$(curl $curlArgs -${1} --user-agent "${UA_Browser}" -SsL --max-time 10 "https://chatgpt.com/cdn-cgi/trace" 2>&1 | grep "loc=" | awk -F= '{print $2}')
+        return
+    fi
+
+    if [[ "$httpcode" == "200" ]] && [[ "$tmpresult" == *"<title>ChatGPT"* ]] && { [[ "$tmpresult" == *"__reactRouterContext"* ]] || [[ "$tmpresult" == *"chatgpt.com/auth/login"* ]] || [[ "$tmpresult" == *"client-bootstrap"* ]]; }; then
+        local ios_result=$(CF_WAF_MARK="" curl $curlArgs -${1} --user-agent "${UA_Browser}" -sSL --max-time 10 "https://ios.chat.openai.com/" 2>&1)
+        local cf_details=$(printf '%s' "$ios_result" | json_query -r '.cf_details // empty')
         if [[ "$cf_details" == *"(1)"* ]]; then
             echo -n -e "\r ChatGPT:\t\t\t\t${Font_Yellow}Web Only (Disallowed ISP[1])${Font_Suffix}\n"
             return
@@ -4169,8 +4186,61 @@ function MediaUnlockTest_ChatGPT() {
             echo -n -e "\r ChatGPT:\t\t\t\t${Font_Yellow}Web Only (Disallowed ISP[2])${Font_Suffix}\n"
             return
         fi
-        echo -n -e "\r ChatGPT:\t\t\t\t${Font_Green}Yes (Region: ${region1})${Font_Suffix}\n"
+        echo -n -e "\r ChatGPT:\t\t\t\t${Font_Green}Yes${regionSuffix}${Font_Suffix}\n"
+        return
     fi
+
+    # Web entry was not a verified 200 OK; check the compliance and mobile endpoints
+    # before classifying as WAF so unsupported regions and ISP blocks stay distinct.
+    local compliance=$(CF_WAF_MARK="" curl $curlArgs -${1} --user-agent "${UA_Browser}" -sS --max-time 10 -H 'Accept: application/json' -H 'Origin: https://platform.openai.com' -H 'Referer: https://platform.openai.com/' "https://api.openai.com/compliance/cookie_requirements" 2>&1)
+    if [[ "$compliance" == *"unsupported_country"* ]]; then
+        if [ -n "$region" ]; then
+            echo -n -e "\r ChatGPT:\t\t\t\t${Font_Red}No  (Unsupported Region: ${region})${Font_Suffix}\n"
+        else
+            echo -n -e "\r ChatGPT:\t\t\t\t${Font_Red}No  (Unsupported Region)${Font_Suffix}\n"
+        fi
+        return
+    fi
+
+    local ios_result=$(CF_WAF_MARK="" curl $curlArgs -${1} --user-agent "${UA_Browser}" -sSL --max-time 10 "https://ios.chat.openai.com/" 2>&1)
+    local cf_details=$(printf '%s' "$ios_result" | json_query -r '.cf_details // empty')
+    if [[ "$ios_result" == *"blocked_why_headline"* ]]; then
+        echo -n -e "\r ChatGPT:\t\t\t\t${Font_Red}No  (Blocked)${Font_Suffix}\n"
+        return
+    fi
+    if [[ "$ios_result" == *"unsupported_country"* ]]; then
+        if [ -n "$region" ]; then
+            echo -n -e "\r ChatGPT:\t\t\t\t${Font_Red}No  (Unsupported Region: ${region})${Font_Suffix}\n"
+        else
+            echo -n -e "\r ChatGPT:\t\t\t\t${Font_Red}No  (Unsupported Region)${Font_Suffix}\n"
+        fi
+        return
+    fi
+    if [[ "$cf_details" == *"(1)"* ]]; then
+        echo -n -e "\r ChatGPT:\t\t\t\t${Font_Red}No  (Disallowed ISP[1])${Font_Suffix}\n"
+        return
+    fi
+    if [[ "$cf_details" == *"(2)"* ]]; then
+        echo -n -e "\r ChatGPT:\t\t\t\t${Font_Red}No  (Disallowed ISP[2])${Font_Suffix}\n"
+        return
+    fi
+
+    if echo "$tmpresult" | grep -qiE 'cf-mitigated: *challenge|<title>(Just a moment|Attention Required)'; then
+        echo -n -e "\r ChatGPT:\t\t\t\t${Font_Red}No  (Banned by WAF)${Font_Suffix}\n"
+        return
+    fi
+
+    if [[ "$httpcode" == "403" ]]; then
+        if [ -n "$region" ]; then
+            echo -n -e "\r ChatGPT:\t\t\t\t${Font_Red}No  (Region: ${region})${Font_Suffix}\n"
+        else
+            echo -n -e "\r ChatGPT:\t\t\t\t${Font_Red}No${Font_Suffix}\n"
+        fi
+        return
+    fi
+
+    debug_log "httpcode=${httpcode} region=${region} matches=$(printf '%s' "$tmpresult" | head -c 200 | tr '\n' ' ')"
+    echo -n -e "\r ChatGPT:\t\t\t\t${Font_Red}Failed (Unexpected Result: ${httpcode})${Font_Suffix}\n"
 }
 
 function MediaUnlockTest_Sora() {
@@ -4193,19 +4263,67 @@ function AIUnlockTest_Gemini_location() {
 }
 
 function AIUnlockTest_Copilot() {
-    local tmp=$(curl $curlArgs -${1} --user-agent "${UA_Browser}" -SsL --max-time 10 "https://copilot.microsoft.com/" 2>&1)
-    local tmp2=$(curl $curlArgs -${1} --user-agent "${UA_Browser}" -SsL --max-time 10 "https://copilot.microsoft.com/turing/conversation/chats?bundleVersion=1.1342.3-cplt.12"  2>&1)
-    if [[ "$tmp" == "curl"* ]]; then
+    local tmpresult=$(curl $curlArgs -${1} --user-agent "${UA_Browser}" -sS --max-time 10 -w '\n%{http_code} %{redirect_url}' "https://copilot.microsoft.com/c/api/user?api-version=2" 2>&1)
+    if [[ "$tmpresult" == "curl"* ]]; then
         print_network_failure "Microsoft Copilot:\t\t\t" "$1" "copilot.microsoft.com"
         return
     fi
-    local result=$(echo "$tmp2" | json_query .result.value  2>&1 | tr -d '"' 2>&1) 
-    local region=$(echo "$tmp" | sed -n 's/.*RevIpCC:"\([^"]*\)".*/\1/p' )
-    if [[ "$result" == "Success" ]];then
-        echo -n -e "\r Microsoft Copilot:\t\t\t${Font_Green}Yes (Region: $(to_upper "$region"))${Font_Suffix}\n"
-    else 
-        echo -n -e "\r Microsoft Copilot:\t\t\t${Font_Red}No  (Region: $(to_upper "$region"))${Font_Suffix}\n"
+    local meta=${tmpresult##*$'\n'}
+    local body=${tmpresult%$'\n'*}
+    if [[ "$tmpresult" != *$'\n'* ]]; then
+        body=""
     fi
+    local httpcode="" redirect_url=""
+    read -r httpcode redirect_url <<<"$meta"
+    if [[ "$httpcode" == "000" ]] || [ -z "$httpcode" ]; then
+        print_network_failure "Microsoft Copilot:\t\t\t" "$1" "copilot.microsoft.com"
+        return
+    fi
+
+    if [[ "$httpcode" == "429" ]]; then
+        local region=$(get_cf_trace_region "$1" "https://copilot.microsoft.com/cdn-cgi/trace")
+        if [ -n "$region" ]; then
+            echo -n -e "\r Microsoft Copilot:\t\t\t${Font_Yellow}Rate Limited (Region: ${region})${Font_Suffix}\n"
+        else
+            echo -n -e "\r Microsoft Copilot:\t\t\t${Font_Yellow}Rate Limited${Font_Suffix}\n"
+        fi
+        return
+    fi
+
+    if echo "$body" | grep -qiE '<title>(Just a moment|Attention Required)'; then
+        echo -n -e "\r Microsoft Copilot:\t\t\t${Font_Red}No  (Banned by WAF)${Font_Suffix}\n"
+        return
+    fi
+
+    if [[ "$httpcode" == "200" ]]; then
+        local region=$(printf '%s' "$body" | json_query -r '.regionCode // empty')
+        region=$(to_upper "$region")
+        if [ -n "$region" ]; then
+            echo -n -e "\r Microsoft Copilot:\t\t\t${Font_Green}Yes (Region: ${region})${Font_Suffix}\n"
+            return
+        fi
+        debug_log "httpcode=200 missing regionCode body=$(printf '%s' "$body" | head -c 200 | tr -d '\n')"
+        echo -n -e "\r Microsoft Copilot:\t\t\t${Font_Red}Failed (Unexpected Result)${Font_Suffix}\n"
+        return
+    fi
+
+    if [[ "$httpcode" == "302" ]] && [[ "$redirect_url" == "https://copilot.microsoft.com/" || "$redirect_url" == "/" ]]; then
+        echo -n -e "\r Microsoft Copilot:\t\t\t${Font_Red}No  (Banned)${Font_Suffix}\n"
+        return
+    fi
+
+    if [[ "$httpcode" == "301" || "$httpcode" == "302" || "$httpcode" == "307" || "$httpcode" == "403" || "$httpcode" == "451" ]]; then
+        local region=$(get_cf_trace_region "$1" "https://copilot.microsoft.com/cdn-cgi/trace")
+        if [ -n "$region" ]; then
+            echo -n -e "\r Microsoft Copilot:\t\t\t${Font_Red}No  (Region: ${region})${Font_Suffix}\n"
+        else
+            echo -n -e "\r Microsoft Copilot:\t\t\t${Font_Red}No${Font_Suffix}\n"
+        fi
+        return
+    fi
+
+    debug_log "httpcode=${httpcode} redirect=${redirect_url} body=$(printf '%s' "$body" | head -c 200 | tr -d '\n')"
+    echo -n -e "\r Microsoft Copilot:\t\t\t${Font_Red}Failed (Unexpected Result: ${httpcode})${Font_Suffix}\n"
 }
 
 function AIUnlockTest_Grok() {
@@ -4248,22 +4366,35 @@ function AIUnlockTest_Grok() {
 }
 
 function AIUnlockTest_Claude(){
-    local result=$(curl $curlArgs -${1} --user-agent "${UA_Browser}" -s -o /dev/null -L --max-time 10 -w '%{url_effective}%{http_code}\n' "https://claude.ai/" 2>&1)
-    if [[ "$result" == *"000" ]]; then
+    local result=$(curl $curlArgs -${1} --user-agent "${UA_Browser}" -s -o /dev/null -L --max-time 10 -w '%{http_code} %{url_effective}' "https://claude.ai/" 2>&1)
+    local httpcode="" effective_url=""
+    read -r httpcode effective_url <<<"$result"
+    if [[ "$result" == "curl"* ]] || [[ "$httpcode" == "000" ]] || [ -z "$httpcode" ]; then
         print_network_failure "Claude:\t\t\t\t" "$1" "claude.ai"
         return
     fi
 
-    if [[ "$result" == *unavailable* ]]; then
-        echo -n -e "\r Claude:\t\t\t\t${Font_Red}No${Font_Suffix}\n"
-        return
-    else
-        echo -n -e "\r Claude:\t\t\t\t${Font_Green}Yes${Font_Suffix}\n"
+    local region=$(get_cf_trace_region "$1" "https://claude.ai/cdn-cgi/trace")
+    local regionSuffix=""
+    if [ -n "$region" ]; then
+        regionSuffix=" (Region: ${region})"
+    fi
+
+    if [[ "$httpcode" == "429" ]]; then
+        echo -n -e "\r Claude:\t\t\t\t${Font_Yellow}Rate Limited${regionSuffix}${Font_Suffix}\n"
         return
     fi
 
-    print_network_failure "Claude:\t\t\t\t" "$1" "claude.ai"
-    return
+    if [[ "$effective_url" == *unavailable* ]] || [[ "$httpcode" == "451" ]]; then
+        if [ -n "$region" ]; then
+            echo -n -e "\r Claude:\t\t\t\t${Font_Red}No  (Region: ${region})${Font_Suffix}\n"
+        else
+            echo -n -e "\r Claude:\t\t\t\t${Font_Red}No${Font_Suffix}\n"
+        fi
+        return
+    fi
+
+    echo -n -e "\r Claude:\t\t\t\t${Font_Green}Yes${regionSuffix}${Font_Suffix}\n"
 }
 
 function MediaUnlockTest_RakutenMagazine() {
@@ -5127,8 +5258,8 @@ function AI_UnlockTest() {
     run_check MediaUnlockTest_ChatGPT ${1} &
     run_check MediaUnlockTest_Sora ${1} &
     AIUnlockTest_Gemini_location ${1} &
-    AIUnlockTest_Copilot ${1} &
-    AIUnlockTest_Claude ${1} &
+    run_check AIUnlockTest_Copilot ${1} &
+    run_check AIUnlockTest_Claude ${1} &
     run_check AIUnlockTest_Grok ${1} &
     )
     wait
